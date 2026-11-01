@@ -752,13 +752,20 @@ void reload_audio_output(struct MPContext *mpctx)
 
     ao_reset(mpctx->ao);
     uninit_audio_out(mpctx);
-    reinit_audio_filters(mpctx); // mostly to issue refresh seek
+    // In case some filter loses its speed on reset.
+    update_speed_filters(mpctx);
 
     struct ao_chain *ao_c = mpctx->ao_chain;
 
     if (ao_c) {
         reset_audio_state(mpctx);
         mp_output_chain_reset_harder(ao_c->filter);
+        // Always reseek: if non-trivial ms of audio was buffered
+        // we would otherwise have a noticeable gap.
+        // Even if only negligible amout was buffered, a decoder
+        // that already sent EOF will not resend EOF nor more data,
+        // so without reseek the AO is never recreated and playback hangs.
+        issue_refresh_seek(mpctx, MPSEEK_EXACT);
     }
 
     // Whether we can use spdif might have changed. If we failed to use spdif
