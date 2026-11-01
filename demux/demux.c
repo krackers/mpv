@@ -268,11 +268,14 @@ struct demux_queue {
     // Represents min/max pts between keyframe_latest and latest (tail) packet.
     double inter_kf_min_pts, inter_kf_max_pts;
     struct demux_packet *keyframe_latest; // This may be set to null if EOF is reached
+     // first keyframe with a known kf_seek_pts. Equal to keyframe_latest otherwise.
     struct demux_packet *keyframe_earliest;
 
     // incrementally maintained seek range, possibly representing an empty range
     // seek_start is the min_pts between first and second keyframe
     // seek_end is the max_pts between second-to-last and last keyframe
+    // seek_start should always equal keyframe_earliest->kf_seek_pts if it exists,
+    // else nopts if keyframe_earliest is null
     double seek_start, seek_end;
     double last_pruned;     // timestamp of last pruned keyframe
 
@@ -468,9 +471,10 @@ static void update_seek_ranges(struct demux_cached_range *range)
             range->is_eof &= queue->is_eof;
             range->is_bof &= queue->is_bof;
 
-            // If the seek range is the empty set
-            // (either both nopts or same pts, then we can't use this range.)
-            if (queue->seek_start >= queue->seek_end) {
+            // If any eager stream lacks a complete seek range (no seek_start,
+            // no seek_end, or empty), the whole range can't be used for seeking.
+            if (queue->seek_start == MP_NOPTS_VALUE ||
+                queue->seek_start >= queue->seek_end) {
                 range->seek_start = range->seek_end = MP_NOPTS_VALUE;
                 break;
             }
@@ -1055,6 +1059,19 @@ static struct demux_cached_range *next_range(struct demux_internal *in, bool int
     return next;
 }
 
+// Return the first keyframe at or after dp that can serve as a seek start:
+// one with a known kf_seek_pts, or keyframe_latest (whose kf_seek_pts may not
+// be known yet). Returns NULL if there is none.
+static struct demux_packet *find_earliest_keyframe(struct demux_queue *queue,
+                                                   struct demux_packet *dp)
+{
+    for (; dp; dp = dp->next) {
+        if (dp->keyframe && (dp->kf_seek_pts != MP_NOPTS_VALUE ||
+                             dp == queue->keyframe_latest))
+            return dp;
+    }
+    return NULL;
+}
 
 // Check whether the next range in the list is, and if it appears to overlap,
 // try joining it into a single range.
@@ -1185,8 +1202,10 @@ static void attempt_range_joining(struct demux_internal *in)
         // Allow IBBB[B]BBBB
         // or BBB[B]IBBBB though
         // Also this only applies to eager streams, since for subs
-        // everything is effectively a keyframe
-        if (q1->keyframe_latest && q2->keyframe_earliest && !key_frame_overlap) {
+        // everything is effectively a keyframe. Trimming may have removed
+        // keyframe_earliest, so use keyframe_latest (which must be set if q2
+        // has at least one keyframe)
+        if (q1->keyframe_latest && q2->keyframe_latest && !key_frame_overlap) {
             MP_WARN(in, "stream %d: overlap range does not contain keyframe\n", n);
             goto failed;
         }
@@ -1233,14 +1252,6 @@ static void attempt_range_joining(struct demux_internal *in)
         // which is the correct thing to do, and we'll set seek_start accordingly.
         //
         // BBB[B]BBB - no keyframe at all in seek range.
-
-        // It might be the case (e.g. sparse stream) that q1 does not currently have any keyframe info, while q2 does.
-        q1->keyframe_earliest = q1->keyframe_earliest ?: q2->keyframe_earliest;
-
-        // Due to the assignment of end->kf_seek_pts, or the above line, we might now have a valid seek pts for
-        // the earliest keyframe, in which case we should update seek_start to match.
-        q1->seek_start = PTS_OR_DEF(q1->seek_start, q1->keyframe_earliest ?
-                                                    q1->keyframe_earliest->kf_seek_pts : MP_NOPTS_VALUE);
 
         // n.b. q2->seek_end might be null, or less than current (after pruning)
         q1->seek_end = MP_PTS_MAX(q2->seek_end, q1->seek_end);
@@ -1294,6 +1305,17 @@ static void attempt_range_joining(struct demux_internal *in)
         // In such a case we should not clobber keyframe_latest
         if (q2->keyframe_latest)
             q1->keyframe_latest = q2->keyframe_latest;
+
+        // Re-derive earliest/seek_start after q1's latest keyframe and its seek_pts is set.
+        // Its latest keyframe may also be its earliest (BB[I]BBBBI).
+
+        // If q1 had no keyframe, none of its packets can qualify (per invariant),
+        // so start at the first appended q2 packet rather than q1->head.
+        q1->keyframe_earliest = find_earliest_keyframe(q1,
+                q1->keyframe_earliest ? q1->keyframe_earliest : join_point);
+
+        q1->seek_start = q1->keyframe_earliest ?
+                         q1->keyframe_earliest->kf_seek_pts : MP_NOPTS_VALUE;
 
         assert(!!q1->keyframe_earliest == !!q1->keyframe_latest);
 
@@ -1363,10 +1385,20 @@ static void adjust_seek_range_on_packet(struct demux_stream *ds,
         if (queue->keyframe_latest && !queue->is_eof) {
             queue->keyframe_latest->kf_seek_pts = queue->inter_kf_min_pts;
             double old_end = queue->range->seek_end;
+
+            // Nothing seekable yet: any earlier keyframes had no usable
+            // timestamps, so the earliest seek keyframe is this one.
             if (queue->seek_start == MP_NOPTS_VALUE)
-                queue->seek_start = queue->inter_kf_min_pts;
+                queue->keyframe_earliest = queue->keyframe_latest;
+
+            // Keep seek_start in sync. This also covers kf_seek_pts being
+            // lowered when a group is finalized again after an earlier EOF.
+            if (queue->keyframe_earliest == queue->keyframe_latest)
+                queue->seek_start = queue->keyframe_latest->kf_seek_pts;
+
             if (queue->inter_kf_max_pts != MP_NOPTS_VALUE)
                 queue->seek_end = queue->inter_kf_max_pts;
+
             queue->is_eof = !dp;
             update_seek_ranges(queue->range);
             attempt_range_join = queue->range->seek_end > old_end;
@@ -1375,9 +1407,11 @@ static void adjust_seek_range_on_packet(struct demux_stream *ds,
         } else {
             queue->is_eof |= ds->eof;
         }
-        if (!queue->keyframe_earliest && dp)
-            queue->keyframe_earliest = dp;
         if (dp) {
+            // Until a keyframe with a known kf_seek_pts exists, earliest mathces latest.
+            if (!queue->keyframe_earliest || queue->seek_start == MP_NOPTS_VALUE)
+                queue->keyframe_earliest = dp;
+
             queue->keyframe_latest = dp;
             // Only reset the values if we have a valid packet
             // This is because we might get EOF, then later get a valid packet
@@ -1801,7 +1835,12 @@ static void prune_old_packets(struct demux_internal *in)
                 struct demux_packet *dp = prev->next;
                 // Note that the next back_pts might be above the lowest buffered
                 // packet, but it will still be only viable lowest seek target.
-                if (dp->keyframe && dp->kf_seek_pts != MP_NOPTS_VALUE) {
+
+                // Also stop at keyframe_latest (kf_seek_pts not known yet).
+                // Otherwise reader_head could stop pruning before it, leaving
+                // keyframe_earliest == NULL while keyframe_latest survives.
+                if (dp->keyframe && (dp->kf_seek_pts != MP_NOPTS_VALUE ||
+                                     dp == queue->keyframe_latest)) {
                     queue->seek_start = dp->kf_seek_pts;
                     queue->keyframe_earliest = dp;
                     queue->next_prune_target = prev;
@@ -1816,6 +1855,9 @@ static void prune_old_packets(struct demux_internal *in)
             done = queue->next_prune_target == queue->head;
             remove_head_packet(queue);
         }
+        // Maintain invariant that kf_earliest is set iff keyframe_latest is set
+        if (!queue->keyframe_earliest)
+            queue->keyframe_earliest = queue->keyframe_latest;
         update_seek_ranges(range);
 
         if (range != in->current_range && range->seek_start == MP_NOPTS_VALUE)
