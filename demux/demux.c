@@ -1673,15 +1673,15 @@ static bool lazy_stream_force_read(struct demux_stream *ds)
     // a queue overflow _will_ occur and your subs probably won't show up on screen. Not much we can do
     // other than fail loudly by printing the queue overflow error message.
     //
-    //
-    // Also note that we don't include ds->selected here since it's the client
-    // responsibility to check that, similar to eager case (if using demux_read then
-    // this is done for you to avoid infinite looping.)
+    // ds->selected checked here too, for consistency with eager case as 
+    // ds->eager implies ds->selected.
 
     // Only lazy (sparse) streams, and only if the reader asked for a target pts
     // (set in dequeue_packet(), reset on seek / track switch).
     bool lazy = !ds->eager;
     bool has_target = ds->force_read_until != MP_NOPTS_VALUE;
+    // CC tracks rely on video decoder, so forcing demuxer won't help here.
+    bool decoder_fed = ds->ignore_eof;
 
     // Demuxer state is out of date while a seek is queued but not yet
     // run. In this case we assume we can still read
@@ -1705,7 +1705,7 @@ static bool lazy_stream_force_read(struct demux_stream *ds)
         ds->queue->last_ts == MP_NOPTS_VALUE ||
         ds->queue->last_ts <= ds->force_read_until;
 
-    return lazy && has_target && demuxer_can_progress && target_not_reached;
+    return lazy && ds->selected && !decoder_fed && has_target && demuxer_can_progress && target_not_reached;
 }
 
 // Returns true if there was "progress" (lock was released temporarily).
