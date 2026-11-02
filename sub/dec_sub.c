@@ -298,8 +298,9 @@ bool sub_read_packets(struct dec_sub *sub, double video_pts, bool force)
         // (relying on demux callback is preferred) until a new enough packet has been seen
         // (or the subtitle decoder's queue is full).
         // Interleaved subtitle will never return "wait" when reading, unless min_pts is set.
-        // For the "forced" read condition we will only ever get "wait" if reading was
-        // forcefully blocked by a client (via demux_block_reading).
+        // For forced reads (min_pts set), the async path returns "wait" while the
+        // demuxer reads ahead to min_pts. The demuxer wakes us when it's satisfied
+        // or gives up (readahead cap / EOF).
         if (st <= 0) {
             // Return "true" (no waiting needed) even in the interleaved case, as
             // there is nothing the client can really do here besides consume more video

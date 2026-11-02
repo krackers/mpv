@@ -321,6 +321,8 @@ struct demux_stream {
     bool global_correct_dts;// all observed so far
     bool global_correct_pos;
 
+    bool lazy_waiting;      // async reader got 0 due to lazy_stream_force_read()
+
     // current queue - used both for reading and demuxing (this is never NULL)
     struct demux_queue *queue;
 
@@ -632,6 +634,7 @@ static void ds_clear_reader_state(struct demux_stream *ds)
     ds->last_ret_pos = -1;
     ds->last_ret_dts = MP_NOPTS_VALUE;
     ds->force_read_until = MP_NOPTS_VALUE;
+    ds->lazy_waiting = false;
 }
 
 // Call if the observed reader state on this stream somehow changes. The wakeup
@@ -1796,6 +1799,14 @@ static bool read_packet(struct demux_internal *in)
 
     pthread_mutex_lock(&in->lock);
 
+    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_stream *ds = in->streams[n]->ds;
+        if (ds->lazy_waiting && !lazy_stream_force_read(ds)) {
+            ds->lazy_waiting = false;
+            wakeup_ds(ds);  // noop if wakeup already delivered
+        }
+    }
+
     if (!in->seeking) {
         if (eof) {
             for (int n = 0; n < in->num_streams; n++)
@@ -2218,6 +2229,7 @@ int demux_read_packet_async_until(struct sh_stream *sh, double min_pts, struct d
         ds->in->eof = false; // force retry
         pthread_cond_signal(&ds->in->wakeup); // possibly read more
     }
+    ds->lazy_waiting = r == 0 && !ds->eager;
     ds->need_wakeup = r != 1;
     pthread_mutex_unlock(&ds->in->lock);
     
