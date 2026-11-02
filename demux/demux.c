@@ -601,6 +601,7 @@ static void free_empty_cached_ranges(struct demux_internal *in)
             if (range->seek_start == MP_NOPTS_VALUE || !in->seekable_cache) {
                 clear_cached_range(in, range);
                 MP_TARRAY_REMOVE_AT(in->ranges, in->num_ranges, n);
+                talloc_free(range);
             } else {
                 if (!worst || (range->seek_end - range->seek_start <
                                worst->seek_end - worst->seek_start))
