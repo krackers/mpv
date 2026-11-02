@@ -2021,7 +2021,7 @@ static struct demux_packet *dequeue_packet(struct demux_stream *ds, double min_p
         pkt->stream = ds->sh->index;
         return pkt;
     }
-    ds->force_read_until = min_pts;
+    ds->force_read_until = MP_ADD_PTS(min_pts, -ds->in->ts_offset);
     if (!ds->reader_head || ds->in->blocked)
         return NULL;
     struct demux_packet *pkt = ds->reader_head;
