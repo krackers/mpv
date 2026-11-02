@@ -232,8 +232,11 @@ class CocoaCB: NSObject {
         // let lastVsync = targetVsync - UInt64(vsyncInterval * 1e6)
 
         // self.libmpv.reportRenderFlip(time: lastVsync)
+        // Accounting for windowserver latency, presenting right after windowserver latches (after 10%)
+        // gets displayed on next to next vsync. Note that pendingSwaps is 1.
+        // In direct display case this is wrong, but it's better to be later than earlier.
         timer?.scheduleAt(time: inOutputTime.pointee.hostTime + UInt64(0.10 * vsyncInterval * 1e9 * 3.0/125.0) , closure: {
-            self.libmpv.reportRenderFlip(time: scheduleTime)
+            self.libmpv.reportRenderFlip(time: scheduleTime + UInt64(vsyncInterval * 1e6))
         })
         return kCVReturnSuccess
     }
