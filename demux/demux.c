@@ -456,11 +456,14 @@ static void update_seek_ranges(struct demux_cached_range *range)
     for (int n = 0; n < range->num_streams; n++) {
         struct demux_queue *queue = range->streams[n];
 
-        // Sanity check: seek_start by construction should be seek_pts of the earliest keyframe.
-        assert((queue->keyframe_earliest && queue->keyframe_earliest->kf_seek_pts == queue->seek_start)
-                || (queue->seek_start == MP_NOPTS_VALUE));
-        // cache being non-empty implies we should have earliest keyframe set.
-        // note that seek_start might be unset though, see explanation in range joining.
+        // Sanity check: seek_start always equals the earliest keyframe's
+        // kf_seek_pts (which may itself be unset if keyframe_earliest ==
+        // keyframe_latest), or is unset if there is no earliest keyframe.
+        assert(queue->keyframe_earliest
+               ? queue->keyframe_earliest->kf_seek_pts == queue->seek_start
+               : queue->seek_start == MP_NOPTS_VALUE);
+        // Index entries are keyframes, so a non-empty index implies we have
+        // an earliest keyframe.
         assert(queue->keyframe_earliest || queue->num_index == 0);
         // Must have a latest keyframe iff we have an earliest keyframe.
         assert(!!queue->keyframe_earliest == !!queue->keyframe_latest);
@@ -1890,9 +1893,14 @@ static void prune_old_packets(struct demux_internal *in)
             done = queue->next_prune_target == queue->head;
             remove_head_packet(queue);
         }
-        // Maintain invariant that kf_earliest is set iff keyframe_latest is set
-        if (!queue->keyframe_earliest)
+        // Maintain the invariant that keyframe_earliest is set iff
+        // keyframe_latest is setm with matching seek_start
+        // (should not be hit in practice)
+        if (!queue->keyframe_earliest) {
             queue->keyframe_earliest = queue->keyframe_latest;
+            queue->seek_start = queue->keyframe_earliest ?
+                                queue->keyframe_earliest->kf_seek_pts : MP_NOPTS_VALUE;
+        }
         update_seek_ranges(range);
 
         if (range != in->current_range && range->seek_start == MP_NOPTS_VALUE)
