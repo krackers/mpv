@@ -1674,12 +1674,35 @@ static bool lazy_stream_force_read(struct demux_stream *ds)
     // Also note that we don't include ds->selected here since it's the client
     // responsibility to check that, similar to eager case (if using demux_read then
     // this is done for you to avoid infinite looping.)
-    return !ds->eager &&
-           !in->last_eof && ds->force_read_until != MP_NOPTS_VALUE &&
-           // A bit of a hack to avoid infinite readahead.
-           (in->seeking || in->demux_ts == MP_NOPTS_VALUE || in->demux_ts <= ds->force_read_until + LAZY_WAIT_READAHEAD_PTS) &&
-           // Stream queue lacks demuxed packet satisfying timestamp condition
-           (ds->queue->last_ts == MP_NOPTS_VALUE || ds->queue->last_ts <= ds->force_read_until);
+
+    // Only lazy (sparse) streams, and only if the reader asked for a target pts
+    // (set in dequeue_packet(), reset on seek / track switch).
+    bool lazy = !ds->eager;
+    bool has_target = ds->force_read_until != MP_NOPTS_VALUE;
+
+    // Demuxer state is out of date while a seek is queued but not yet
+    // run. In this case we assume we can still read
+    bool stale_demux_state = in->seeking;
+
+    // The demuxer position hasn't gone further than LAZY_WAIT_READAHEAD_PTS
+    // past the target. This caps readahead when the next packet of this
+    // stream is far away (or doesn't exist). NOPTS means nothing has been
+    // demuxed since the last seek.
+    bool within_readahead_limit =
+        in->demux_ts == MP_NOPTS_VALUE ||
+        in->demux_ts <= ds->force_read_until + LAZY_WAIT_READAHEAD_PTS;
+
+    bool demuxer_can_progress =
+        stale_demux_state || (!in->last_eof && within_readahead_limit);
+
+    // No packet past the target has been demuxed into this stream's queue
+    // yet. Uses <= so we keep going until a packet *after* the target shows
+    // up, which guarantees all packets at or before the target are queued.
+    bool target_not_reached =
+        ds->queue->last_ts == MP_NOPTS_VALUE ||
+        ds->queue->last_ts <= ds->force_read_until;
+
+    return lazy && has_target && demuxer_can_progress && target_not_reached;
 }
 
 // Returns true if there was "progress" (lock was released temporarily).
