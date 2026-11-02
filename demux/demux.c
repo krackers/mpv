@@ -1014,20 +1014,25 @@ static void add_index_entry(struct demux_queue *queue, struct demux_packet *dp)
 {
     assert(dp->keyframe && dp->kf_seek_pts != MP_NOPTS_VALUE);
 
-    if (queue->num_index) {
-        double prev = queue->index[queue->num_index - 1]->kf_seek_pts;
-        if (dp->kf_seek_pts < prev + queue->index_distance)
-            return;
-    }
+    while (1) {
+        // Must be re-checked after every compaction, since index_distance grows.
+        if (queue->num_index) {
+            double prev = queue->index[queue->num_index - 1]->kf_seek_pts;
+            if (dp->kf_seek_pts < prev + queue->index_distance)
+                return;
+        }
 
-    while (queue->num_index == MAX_INDEX_ENTRIES) {
+        if (queue->num_index < MAX_INDEX_ENTRIES)
+            break;
+
         // For case of video streams where keyframes may not be even
         // we can't directly just take every other index
         // but instead should keep indices with a distance that satisfies the new distance
         queue->index_distance *= 2;
         int current_index = 0;
         for (int i = 1; i < MAX_INDEX_ENTRIES; i++) {
-            if (queue->index[i]->kf_seek_pts - queue->index[current_index]->kf_seek_pts >= queue->index_distance) {
+            if (queue->index[i]->kf_seek_pts -
+                queue->index[current_index]->kf_seek_pts >= queue->index_distance) {
                 queue->index[++current_index] = queue->index[i];
             }
         }
@@ -1036,6 +1041,7 @@ static void add_index_entry(struct demux_queue *queue, struct demux_packet *dp)
 
     queue->index[queue->num_index++] = dp;
 }
+
 
 // Return the first keyframe at or after dp that can serve as a seek start:
 // one with a known kf_seek_pts, or keyframe_latest (whose kf_seek_pts may not
