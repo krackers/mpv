@@ -1035,30 +1035,6 @@ static void add_index_entry(struct demux_queue *queue, struct demux_packet *dp)
     queue->index[queue->num_index++] = dp;
 }
 
-// If intersecting is true, returns the fathest overlapping range
-// Otherwise returns the closest non-overlapping range.
-static struct demux_cached_range *next_range(struct demux_internal *in, bool intersecting) {
-    struct demux_cached_range *next = NULL;
-    double next_dist = INFINITY;
-
-    assert(in->current_range && in->num_ranges > 0);
-    assert(in->current_range == in->ranges[in->num_ranges - 1]);
-
-    for (int n = 0; n < in->num_ranges - 1; n++) {
-        struct demux_cached_range *range = in->ranges[n];
-
-        if (in->current_range->seek_start <= range->seek_start) {
-            // This uses ">" to get some non-0 overlap.
-            double dist = (in->current_range->seek_end - range->seek_start) * (intersecting ? 1 : -1);
-            if (dist > 0 && dist < next_dist) {
-                next = range;
-                next_dist = dist;
-            }
-        }
-    }
-    return next;
-}
-
 // Return the first keyframe at or after dp that can serve as a seek start:
 // one with a known kf_seek_pts, or keyframe_latest (whose kf_seek_pts may not
 // be known yet). Returns NULL if there is none.
@@ -1073,14 +1049,49 @@ static struct demux_packet *find_earliest_keyframe(struct demux_queue *queue,
     return NULL;
 }
 
+// Find the best range to join into the current one: it must start inside the
+// current range and extend past its end. Ranges fully covered by the current
+// range are redundant so are cleared (will be freed by free_empty_cached_ranges()).
+static struct demux_cached_range *find_joinable_range(struct demux_internal *in)
+{
+    struct demux_cached_range *cur = in->current_range;
+    struct demux_cached_range *best = NULL;
+
+    assert(cur && in->num_ranges > 0);
+    assert(cur == in->ranges[in->num_ranges - 1]);
+
+    if (cur->seek_start == MP_NOPTS_VALUE)
+        return NULL;
+
+    for (int n = 0; n < in->num_ranges - 1; n++) {
+        struct demux_cached_range *range = in->ranges[n];
+
+        if (range->seek_start == MP_NOPTS_VALUE ||
+            range->seek_start < cur->seek_start ||
+            range->seek_start >= cur->seek_end)   // Ensure non-0 overlap
+            continue;
+
+        if (range->seek_end <= cur->seek_end) {
+            clear_cached_range(in, range);
+            continue;
+        }
+
+        if (!best || range->seek_end > best->seek_end)
+            best = range;
+    }
+    return best;
+}
+
 // Check whether the next range in the list is, and if it appears to overlap,
 // try joining it into a single range.
 static void attempt_range_joining(struct demux_internal *in)
 {
-    struct demux_cached_range *next = next_range(in, /*intersecting=*/ true);
+    struct demux_cached_range *next = find_joinable_range(in);
 
-    if (!next)
+    if (!next) {
+        free_empty_cached_ranges(in);
         return;
+    }
 
     MP_VERBOSE(in, "going to join ranges %f-%f + %f-%f\n",
                in->current_range->seek_start, in->current_range->seek_end,
