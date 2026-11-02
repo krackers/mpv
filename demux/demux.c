@@ -261,6 +261,7 @@ struct demux_queue {
     bool correct_pos;       // packet pos is strictly monotonically increasing
     int64_t last_pos;       // for determining correct_pos
     int64_t last_pos_fixup; // for filling in unset dp->pos values
+    int64_t last_orig_pos;  // original (pre-fixup) pos of last real packet
     double last_dts;        // for determining correct_dts
     double last_ts;         // timestamp of the last packet added to queue
 
@@ -565,6 +566,7 @@ static void clear_queue(struct demux_queue *queue)
     queue->last_pos = -1;
     queue->last_ts = queue->last_dts = MP_NOPTS_VALUE;
     queue->last_pos_fixup = -1;
+    queue->last_orig_pos = -1;
     queue->inter_kf_min_pts = queue->inter_kf_max_pts = MP_NOPTS_VALUE;
 
     queue->is_eof = false;
@@ -1165,9 +1167,11 @@ static void attempt_range_joining(struct demux_internal *in)
                 {
                     // Do some additional checks as a (imperfect) sanity check
                     // in case pos/dts are not "correct" across the ranges (we
-                    // never actually check that).
-                    if (dp->dts != end->dts || dp->pos != end->pos ||
-                        dp->pts != end->pts || dp->len != end->len)
+                    // never actually check that). pos may be synthetic
+                    // (see demux_add_packet), so check that conditionally
+                    if (dp->dts != end->dts || dp->pts != end->pts ||
+                        dp->len != end->len ||
+                        (!ds->global_correct_dts && dp->pos != end->pos))
                     {
                         MP_WARN(in, "stream %d: weird demuxer behavior\n", n);
                         goto failed;
@@ -1332,6 +1336,7 @@ static void attempt_range_joining(struct demux_internal *in)
 
         
         q1->last_pos_fixup = -1;
+        q1->last_orig_pos = -1;
 
         q2->head = q2->tail = NULL;
         q2->next_prune_target = NULL;
@@ -1473,10 +1478,18 @@ void demux_add_packet(struct sh_stream *stream, demux_packet_t *dp)
     bool drop = !ds->selected || in->seeking || ds->sh->attached_picture;
 
     if (!drop) {
-        // If libavformat splits packets, some packets will have pos unset, so
-        // make up one based on the first packet => makes refresh seeks work.
-        if ((dp->pos < 0 || dp->pos == queue->last_pos_fixup) && !dp->keyframe && queue->last_pos_fixup >= 0) {
+        // If libavformat splits packets, some packets will have pos unset or
+        // repeat the pos of the container packet. Make up strictly increasing
+        // values from the last real pos, so refresh seeks and joining work.
+        // (Guaranteed to not overlap with next real pos since k synthetic packets came
+        // from one container packet that is at least k bytes long.)
+        int64_t orig_pos = dp->pos;
+        if (!dp->keyframe && queue->last_pos_fixup >= 0 &&
+            (orig_pos < 0 || orig_pos == queue->last_orig_pos))
+        {
             dp->pos = queue->last_pos_fixup + 1;
+        } else if (orig_pos >= 0) {
+            queue->last_orig_pos = orig_pos;
         }
         queue->last_pos_fixup = dp->pos;
     }
@@ -1909,8 +1922,11 @@ static void execute_seek(struct demux_internal *in)
         !(flags & (SEEK_FORWARD | SEEK_FACTOR)) &&
         pts <= in->d_thread->start_time;
 
-    for (int n = 0; n < in->num_streams; n++)
+    for (int n = 0; n < in->num_streams; n++) {
         in->streams[n]->ds->queue->last_pos_fixup = -1;
+        in->streams[n]->ds->queue->last_orig_pos = -1;
+    }
+    
 
     pthread_mutex_unlock(&in->lock);
 
