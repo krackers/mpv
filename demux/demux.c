@@ -1315,6 +1315,11 @@ static void attempt_range_joining(struct demux_internal *in)
         if (q1->keyframe_latest) {
             q1->keyframe_latest->kf_seek_pts =
                 MP_PTS_MIN(q1->keyframe_latest->kf_seek_pts, kf_overlap_seek_pts[n]);
+            // Now finalized, so add to index (unless EOF handling already did).
+            if (q1->keyframe_latest->kf_seek_pts != MP_NOPTS_VALUE &&
+                (q1->num_index == 0 || q1->index[q1->num_index - 1] != q1->keyframe_latest)) {
+                add_index_entry(q1, q1->keyframe_latest);
+            }
         }
         // Case like IBBB[B]BBBB
         // In such a case we should not clobber keyframe_latest
