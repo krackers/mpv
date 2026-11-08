@@ -146,6 +146,12 @@ struct vo_internal {
                                      // vsync_interval every vsync, except for major jumps when
                                      // is reset to prev_vsync.
 
+    // Used for calibrated swap latency estimation, if no presentation feedback
+    int64_t last_swap_time; // when returned from last swap (0 if never)
+    int64_t calib_start;    // time of first swap from empty queue (0 = not calibrating)
+    int calib_swaps;        // number of swaps since calib_start, including first swap
+    int swap_latency;       // estimated number of vsyncs between swap return and frame's display
+
     int drop_point;
     double estimated_vsync_interval;
     double estimated_vsync_jitter;
@@ -384,6 +390,76 @@ static double vsync_stddef(struct vo *vo, double ref_vsync)
     return sqrt(jitter / in->num_vsync_samples);
 }
 
+#define CALIB_IDLE_VSYNCS 6                         // max gap needed to (re)start a calibration run
+#define CALIB_SWAPS 8                               // wait for this many swaps after calibration (re)start
+#define CALIB_MAX_LATENCY (CALIB_IDLE_VSYNCS - 1)
+
+
+/**
+ * Estimate queue depth at steady state based on difference between # of swaps
+ * and number of vsyncs in an interval. This only accounts for latency from queue
+ * depth (e.g. double buffering), not compositor latency or external factors.
+ * Must be called locked. gap is in # of vsyncs (possibly fractional) since last swap.
+ */
+static void calibrate_swap_latency(struct vo *vo, int64_t now, double gap)
+{
+    struct vo_internal *in = vo->in;
+
+    // Since we assume fully drained, if we start measuring from a partly
+    // drained queue, our estimated queue depth is lower than the
+    // actual. Since we keep largest value anyway this is fine.
+    if (gap >= MPMIN(in->swap_latency + 2, CALIB_IDLE_VSYNCS)) {
+        in->calib_start = now;
+        in->calib_swaps = 0;
+    }
+    if (!in->calib_start)
+        return;
+    in->calib_swaps++;
+
+    // Measure once the queue has filled, on a swap that waited for a vsync.
+    if (in->calib_swaps < CALIB_SWAPS || gap < 0.5)
+        return;
+
+    // # of vsyncs in (calib_start, now], taking now as just after the vsync
+    // that unblocked this swap.
+    // Every swap adds a frame while every vsync displays one (removes from pending).
+    // So if n total swaps starting from empty, frames still queued = n - vsyncs elapsed.
+    // which becomes the latency it takes for newly swapped frame to be shown.
+    int vsyncs = (int)((now - in->calib_start) / in->vsync_interval) + 1;
+    int queued = in->calib_swaps - vsyncs;
+    in->calib_start = 0;
+
+    if (queued > in->swap_latency && queued <= CALIB_MAX_LATENCY) {
+        MP_VERBOSE(vo, "Estimated swap latency: %d vsync(s).\n", queued);
+        in->swap_latency = queued;
+        in->num_successive_vsyncs = 0;    // timestamps jump; redo warm-up
+    }
+}
+
+
+// Estimate when the frame just swapped will be displayed, from the time the
+// swap returned. Must be called locked, before last_swap_time is updated.
+static int64_t estimate_display_time(struct vo *vo, int64_t now)
+{
+    struct vo_internal *in = vo->in;
+    double vsync = in->vsync_interval;
+
+    if (!in->expecting_vsync || vsync <= 1) {
+        return now;
+    }
+
+    double gap = in->last_swap_time ? (now - in->last_swap_time) / vsync
+                                    : INFINITY;
+
+    // Swap didn't block, so queue not in steady state yet.
+    if (gap < 0.5)
+        in->num_successive_vsyncs = 0;
+
+    calibrate_swap_latency(vo, now, gap);
+    return now + (int64_t)(in->swap_latency * vsync);
+}
+
+
 #define MAX_VSYNC_SAMPLES 200
 #define DELAY_VSYNC_SAMPLES 5
 
@@ -554,6 +630,8 @@ static void update_display_fps(struct vo *vo)
         in->nominal_vsync_interval =  display_fps > 0 ? 1e6 / display_fps : 0;
         in->vsync_interval = MPMAX(in->nominal_vsync_interval, 1);
         in->display_fps = display_fps;
+        in->swap_latency = 0;
+        in->calib_start = 0;
 
         MP_VERBOSE(vo, "Assuming %f FPS for display sync.\n", display_fps);
 
@@ -954,7 +1032,7 @@ bool vo_render_frame_external(struct vo *vo)
         uint64_t bef = mach_absolute_time();
 
         vo->driver->flip_page(vo);
-
+        int64_t swap_done = mp_time_us();
         uint64_t aft = mach_absolute_time();
         // printf("flip time %f\n", (aft - bef)*mach_timebase_ratio*1e6);
 
@@ -967,11 +1045,16 @@ bool vo_render_frame_external(struct vo *vo)
         if (vo->driver->get_vsync)
             vo->driver->get_vsync(vo, &vsync);
 
-        // Make up some crap if presentation feedback is missing.
-        if (vsync.last_queue_display_time < 0)
-            vsync.last_queue_display_time = mp_time_us();
-
         pthread_mutex_lock(&in->lock);
+        if (vsync.last_queue_display_time < 0) {
+            // If no presentation feedback, estimate from
+            // post-swap time & queue depth
+            vsync.last_queue_display_time = estimate_display_time(vo, swap_done);
+        } else {
+            in->calib_start = 0;
+        }
+        in->last_swap_time = swap_done;
+
         in->dropped_frame = prev_drop_count < vo->in->drop_count;
         in->rendering = false;
 
@@ -1043,6 +1126,9 @@ static void do_redraw(struct vo *vo)
     }
 
     vo->driver->flip_page(vo);
+    pthread_mutex_lock(&in->lock);
+    in->last_swap_time = mp_time_us();
+    pthread_mutex_unlock(&in->lock);
 
     if (frame != &dummy)
         talloc_free(frame);
