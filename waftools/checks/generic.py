@@ -1,6 +1,6 @@
 import os
 import inflector
-from distutils.version import StrictVersion
+from version import StrictVersion
 from waflib.ConfigSet import ConfigSet
 from waflib import Utils
 

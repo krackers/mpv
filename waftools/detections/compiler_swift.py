@@ -2,7 +2,7 @@ import re
 import string
 import os.path
 from waflib import Utils
-from distutils.version import StrictVersion
+from version import StrictVersion
 
 
 def __run(cmd):
